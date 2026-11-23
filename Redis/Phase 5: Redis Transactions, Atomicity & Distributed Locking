@@ -1,0 +1,247 @@
+Phase 5: Redis Transactions, Atomicity & Distributed Locking
+
+1. Redis Transactions
+	1.1 What is a transaction?
+		A transaction is a group of operations treated as a single unit of execution.
+		for e.g - 	UPDATE accounts SET balance = balance - 500
+				WHERE id = 1;
+
+				UPDATE accounts SET balance = balance + 500
+				WHERE id = 2;
+		
+		We want both operations to execute together without another client inserting commands between them.
+		Redis provides transactions using:
+			- MULTI
+			- EXEC
+			- DISCARD
+			- WATCH
+	
+	1.2 MULTI and EXEC
+		MULTI starts a transaction.
+		Commands sent after MULTI are queued rather than executed immediately.
+		EXEC executes all queued commands sequentially.
+		Important interview concept: Redis executes a transaction without interleaving commands from other clients during its execution.
+		However, Redis transactions do not provide full SQL-style ACID transactions.
+	
+	1.3 DISCARD
+		What if you start a transaction but decide not to execute it?
+			Use DISCARD.
+	
+	1.4 Does Redis support rollback?
+		No. Redis transactions do not support rollback when an individual command fails during execution.
+		There are two different error situations:
+			- Queue-time errors: For example, an invalid command or wrong number of arguments. Redis marks the transaction as erroneous, and EXEC aborts it.
+			- Execution-time errors: For example, INCR on a string containing non-numeric data. Other queued commands still execute.
+	
+	Interview answer: Redis transactions guarantee isolation of the queued execution, but they do not provide SQL-style rollback for runtime command errors.
+	
+2. WATCH: Optimistic Locking
+	2.1 What problem does WATCH solve?
+		suppose both servers want to deduct 500 from a balance.
+		Now, We need to make sure that the balance has not changed between reading it and writing the updated value.
+		This is called Optimistic Locking.
+	
+	2.2 What is optimistic locking?
+		Optimistic locking assumes that conflicts are relatively uncommon.
+		Instead of locking the resource immediately, we:
+			1. Read the current value.
+			2. Perform calculations.
+			3. Check whether the value changed.
+			4. If it changed, cancel and retry.
+		Redis provides this mechanism through WATCH.
+	
+	2.3 How WATCH works
+		WATCH monitors one or more keys.
+		If a watched key is modified by another client before EXEC, the transaction is aborted.
+		If another client modifies account:1 after WATCH and before EXEC, Redis returns a null result for the transaction.
+		The queued commands are not executed.
+		Important details:
+			- WATCH must happen before MULTI.
+			- Multiple keys can be watched.
+			- A watched key changing and then changing back still counts as a modification.
+			- EXEC or UNWATCH clears the watch state.
+			- The watch is associated with the current client connection.
+	
+	2.4 Practical account deduction example
+		Suppose the balance is ₹1,000 and we want to deduct ₹500 only if sufficient funds exist.
+			WATCH account:1
+			GET account:1
+		Application reads the balance. If sufficient:
+			MULTI
+			DECRBY account:1 500
+			EXEC
+		If another client changes the balance before EXEC, the transaction aborts.
+		Your application should retry the operation by reading the latest balance again.
+		Important: This example illustrates the mechanism, but production code should also validate the balance and perform the conditional deduction safely.
+		You can use a Lua script for that, which we'll cover shortly.
+	
+	Optimistic vs Pessimistic Locking
+		Optimistic locking				Pessimistic locking
+		
+		Assumes conflicts are rare			Assumes conflicts may occur
+		Checks for changes before committing		Acquires a lock before modifying
+		May need retries				Other clients may wait
+		Redis WATCH					Redis distributed lock pattern
+		
+3. Atomic Operations
+	3.1 What is atomicity?
+		Atomicity means an operation happens completely or not at all. There should be no observable intermediate state.
+		Now Suppose two servers read a variable as 10 and perform write operation then the value becomes 11 after write in both servers but the expected was 12.
+		This is a race condition called a lost update.
+	
+	3.2 Redis INCR solves this
+		Instead of implementing read-modify-write in application code:
+			GET counter
+			SET counter 11
+		Use:
+			INCR counter
+		
+		Redis executes INCR atomically.
+		Two clients can execute:	
+			INCR counter
+			INCR counter	
+		The result will be incremented twice.
+		
+		Atomic
+ 			INCR, DECR, INCRBY, DECRBY and other individual Redis commands execute atomically.
+ 		Why?
+ 			Redis processes commands sequentially. Another client's command cannot interrupt an individual command while it is executing.
+ 			
+ 	3.3 Individual command atomicity vs transaction atomicity
+ 		This distinction matters a lot.
+ 			Individual command					Redis transaction
+ 			
+			One command executes atomically				Group of queued commands executes without interleaving
+			Example: INCR						Example: MULTI + EXEC
+			No other client interrupts it				No other client command runs between queued commands
+			No rollback needed for a single atomic command		No automatic rollback on runtime command errors
+		
+		Remember: Atomic execution does not automatically mean your entire business operation is correct.
+		For example, checking a balance and then deducting money requires more than simply calling GET followed by DECRBY.
+		
+4. Distributed Locks
+	4.1 What is a distributed lock?
+		A distributed lock ensures that only one application instance can access a shared resource or execute a particular critical section at a time.
+		Why do we need it?
+			Suppose three servers receive a request to provision the same company.
+				Without a distributed lock:
+					- Server A starts provisioning.
+					- Server B starts provisioning.
+					- Server C starts provisioning.
+			Now you have three workers creating the company.
+			Your database might survive. Your sanity probably won't.
+			A distributed lock prevents this concurrency problem.
+	
+	4.2 SET NX EX
+		Redis provides a simple way to acquire a lock.
+			SET lock:order:101 server-A NX EX 30
+			Part		Meaning
+			SET		Store a key-value pair
+			lock:order:101	Lock key
+			server-A	Lock owner/token
+			NX		Set only if key does not exist
+			EX 30		Expire after 30 seconds
+		
+		Why NX?
+			NX means "only if Not eXists".'
+		Why EX?
+			It gives the lock a timeout.
+	4.3 Lock acquisition flow
+		Server A requests lock, Redis stores token-A, Server A processes order
+		SET lock:order:101 token-B NX EX 30, The key already exists, so Redis rejects the acquisition.
+	
+	4.4 Why do we need lock ownership?
+		Suppose:
+			1. Server A acquires the lock.
+			2. Server A takes longer than 30 seconds.
+			3. Redis expires the lock.
+			4. Server B acquires the lock.
+			5. Server A finally finishes processing.
+		
+		Now Server A attempts to delete the lock.
+		If it simply executes:
+			DEL lock:order:101
+		It deletes Server B's lock!
+			That is a serious bug.
+		We need to verify ownership before releasing the lock.
+	
+	4.5 Safe lock release
+		Use a unique token for every lock acquisition.
+		for e.g - SET lock:order:101 token-A NX EX 30
+		When releasing the lock, execute a Lua script
+		What happens?
+			- If the lock belongs to Server A, Redis deletes it.
+			- If the lock belongs to Server B, Redis does nothing.
+		
+		This is called owner-checked lock release.
+		The Lua script executes atomically in Redis, so another client cannot modify the key between the ownership check and deletion.
+	
+	4.6 Why is a unique token important?
+		Never use a generic value such as: SET lock:order:101 locked NX EX 30
+		Use a unique random token instead. The token identifies the owner of that specific lock acquisition. It should be generated freshly for each acquisition attempt.	
+		
+5. What happens if a server crashes while holding a lock?
+	Server A crashes immediately after acquiring the lock. Redis automatically expires the key after 30 seconds.
+	Server B can then acquire the lock. This is why expiration is important. But there is a problem.
+	The long-running task problem
+		Server A is running a 60 sec task and lock expires after 30 sec, now Server B starts preparing the same order.
+		This is called a lock expiry problem.
+	Solutions include:
+		1. Choose a sensible lock duration.
+		2. Renew the lock while processing, but only if the ownership token still matches.
+		3. Make operations idempotent.
+		4. Use fencing tokens when the protected resource needs protection against stale lock holders.
+	
+	What are fencing tokens?
+		A fencing token is a monotonically increasing number assigned to each successful lock acquisition.
+	
+	Suppose Server A's lock expires, and Server B acquires the lock.
+	Even if Server A wakes up and tries to write stale data, the protected resource can reject token 101 because it has already accepted token 102.
+	Important: A random UUID lock value is not a fencing token. Fencing requires an increasing token and enforcement by the resource being protected.
+	
+6. Redlock Algorithm
+	6.1 What is Redlock?
+		It attempts to acquire the same lock across multiple independent Redis nodes to reduce dependence on a single Redis primary.
+	
+		Basic process:
+			1. Generate a unique random lock token.
+			2. Record the start time.
+			3. Attempt SET resource_name token NX PX expiry on each Redis master.
+			4. Count successful acquisitions.
+			5. Calculate remaining validity after accounting for elapsed time and clock drift.
+			6. If a majority grants the lock and sufficient validity remains, consider the lock acquired.
+			7. Otherwise, release any locks acquired and retry later.
+		
+		For five nodes, a majority means three.
+		
+	6.2 Why Redlock?
+		A single Redis primary has a failover risk.
+		For example:
+			1. Primary grants a lock.
+			2. The lock has not replicated to its replica.
+			3. Primary crashes.
+			4. Replica gets promoted.
+			5. Another client acquires the same lock.
+		Now two clients may believe they own the lock.
+		Redlock tries to reduce this risk by acquiring locks across multiple independent masters.
+	
+	6.3 Is Redlock always necessary?
+		No
+		For many ordinary application use cases, a single Redis primary with atomic lock acquisition, expiration, ownership checking, and proper failure handling may be sufficient.
+		For high-stakes operations, fencing tokens and database-level constraints are often more important than simply choosing a more elaborate lock algorithm.
+
+7. Questions
+	Q1. What is a Redis transaction?
+	Q2. What is WATCH used for?
+	Q3. What is a distributed lock?
+	Q4. How would you prevent two servers from processing the same order?
+	Q5. How does SET NX work?
+	Q6. What happens if a server crashes while holding a lock?
+	Q7. What is the difference between optimistic and pessimistic locking?
+	Q8. Does Redis support rollback?
+	Q9. Why is INCR safer than GET followed by SET?
+	Q10. Why should a lock have an expiration time?
+	Q11. Why should lock release use Lua?
+	Q12. What is a fencing token?
+	Q13. What is the Redlock algorithm?
+	Q14. Can Redis locks guarantee exactly-once processing?
